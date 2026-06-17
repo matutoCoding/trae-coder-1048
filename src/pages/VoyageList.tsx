@@ -1,11 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useEffect, useRef } from 'react';
 import { useAppStore } from '@/store';
 import { cn, formatDate, formatDateTime, formatRelativeTime, voyageStatusLabel, voyageStatusColor, logTypeConfig } from '@/lib/utils';
+import { useToast } from '@/components/Toast';
 import ReactECharts from 'echarts-for-react';
 import {
   Ship, Calendar, Users, Target, MapPin, ChevronRight,
   Anchor, Compass, Gauge, User, ScrollText, AlertTriangle,
-  Info, Activity, Database, Plus, MessageSquare
+  Info, Activity, Database, Plus, MessageSquare, Search,
+  Filter, X, Circle, ZoomIn, Navigation
 } from 'lucide-react';
 import type { Voyage, VoyageLog } from '@/types';
 
@@ -23,11 +25,24 @@ const logTypeLabelMap: Record<string, string> = {
   data: '数据采集',
 };
 
+const logFilterOptions: { key: VoyageLog['type'] | 'all'; label: string; icon: typeof Info }[] = [
+  { key: 'all', label: '全部', icon: Filter },
+  { key: 'info', label: '系统信息', icon: Info },
+  { key: 'event', label: '现场事件', icon: Activity },
+  { key: 'data', label: '数据采集', icon: Database },
+  { key: 'warning', label: '告警', icon: AlertTriangle },
+];
+
 export default function VoyageList() {
-  const { voyages, surveyBlocks, voyageLogs } = useAppStore();
+  const { voyages, surveyBlocks, voyageLogs, setSelectedVoyageId } = useAppStore();
+  const { showToast } = useToast();
   const [selectedId, setSelectedId] = useState<string | null>(voyages[0]?.id || null);
   const [showAddLog, setShowAddLog] = useState(false);
   const [newLog, setNewLog] = useState({ type: 'info' as VoyageLog['type'], title: '', content: '' });
+  const [logTypeFilter, setLogTypeFilter] = useState<VoyageLog['type'] | 'all'>('all');
+  const [logKeyword, setLogKeyword] = useState('');
+  const [highlightedLogId, setHighlightedLogId] = useState<string | null>(null);
+  const logContainerRef = useRef<HTMLDivElement>(null);
 
   const sortedVoyages = useMemo(
     () => [...voyages].sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime()),
@@ -41,12 +56,38 @@ export default function VoyageList() {
 
   const selectedVoyage = sortedVoyages.find(v => v.id === selectedId);
   const selectedBlock = surveyBlocks.find(b => b.id === selectedVoyage?.block_id);
-  const selectedLogs = useMemo(
-    () => voyageLogs.filter(l => l.voyage_id === selectedId).sort((a, b) =>
-      new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-    ),
-    [voyageLogs, selectedId]
+
+  // 全部日志（用于全局搜索）
+  const allLogs = useMemo(
+    () => [...voyageLogs].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()),
+    [voyageLogs]
   );
+
+  // 当前航次日志，带筛选
+  const selectedLogs = useMemo(() => {
+    let list = voyageLogs.filter(l => l.voyage_id === selectedId);
+    if (logTypeFilter !== 'all') list = list.filter(l => l.type === logTypeFilter);
+    if (logKeyword.trim()) {
+      const kw = logKeyword.trim().toLowerCase();
+      list = list.filter(l =>
+        l.title.toLowerCase().includes(kw) ||
+        l.content.toLowerCase().includes(kw) ||
+        l.author.toLowerCase().includes(kw)
+      );
+    }
+    return list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }, [voyageLogs, selectedId, logTypeFilter, logKeyword]);
+
+  // 全局搜索：跨航次
+  const globalSearchResults = useMemo(() => {
+    if (!logKeyword.trim()) return [];
+    const kw = logKeyword.trim().toLowerCase();
+    return allLogs.filter(l =>
+      l.title.toLowerCase().includes(kw) ||
+      l.content.toLowerCase().includes(kw) ||
+      l.author.toLowerCase().includes(kw)
+    ).slice(0, 20);
+  }, [allLogs, logKeyword]);
 
   const timelineOption = useMemo(() => {
     const vesselY: Record<string, number> = {};
@@ -176,7 +217,10 @@ export default function VoyageList() {
   }, [voyages, vessels, selectedId]);
 
   const handleAddLog = () => {
-    if (!selectedId || !newLog.title.trim()) return;
+    if (!selectedId || !newLog.title.trim()) {
+      showToast('error', '请填写日志标题');
+      return;
+    }
     const log: VoyageLog = {
       id: `log-${Date.now()}`,
       voyage_id: selectedId,
@@ -189,11 +233,48 @@ export default function VoyageList() {
     useAppStore.getState().addVoyageLog(log);
     setNewLog({ type: 'info', title: '', content: '' });
     setShowAddLog(false);
+    showToast('success', '日志已添加', `${logTypeLabelMap[log.type]} · ${log.title}`);
   };
+
+  const handleLogClick = (log: VoyageLog) => {
+    // 切换到对应航次
+    if (log.voyage_id !== selectedId) {
+      setSelectedId(log.voyage_id);
+      setSelectedVoyageId(log.voyage_id);
+      showToast('info', '已定位到对应航次', voyages.find(v => v.id === log.voyage_id)?.name);
+    }
+    // 高亮日志并滚动
+    setHighlightedLogId(log.id);
+    setTimeout(() => {
+      const el = document.getElementById(`log-item-${log.id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 200);
+    setTimeout(() => setHighlightedLogId(null), 3000);
+    showToast('info', `日志时间：${formatDateTime(log.timestamp)}`, log.title);
+  };
+
+  const handleJumpToVoyageOfLog = (log: VoyageLog) => {
+    setSelectedId(log.voyage_id);
+    setSelectedVoyageId(log.voyage_id);
+    setHighlightedLogId(log.id);
+    showToast('success', '已跳转到对应航次', voyages.find(v => v.id === log.voyage_id)?.name);
+  };
+
+  // 日志类型统计（用于筛选栏显示数量）
+  const logTypeStats = useMemo(() => {
+    const stats: Record<string, number> = { all: 0 };
+    voyageLogs.filter(l => l.voyage_id === selectedId).forEach(l => {
+      stats[l.type] = (stats[l.type] || 0) + 1;
+      stats.all++;
+    });
+    return stats;
+  }, [voyageLogs, selectedId]);
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-gradient-to-br from-ocean-500/30 to-deep-500/20 border border-ocean-500/30">
             <Ship className="w-6 h-6 text-ocean-300" />
@@ -203,7 +284,7 @@ export default function VoyageList() {
             <p className="text-sm text-slate-400">深海勘查航次计划、执行监控与日志记录</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button className="btn-secondary text-sm flex items-center gap-2">
             <Calendar className="w-4 h-4" /> 筛选
           </button>
@@ -214,7 +295,7 @@ export default function VoyageList() {
       </div>
 
       <div className="glass-card p-5">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
           <div className="flex items-center gap-2">
             <Compass className="w-5 h-5 text-ocean-400" />
             <h2 className="section-title">航次时间线（按船舶分组）</h2>
@@ -231,7 +312,10 @@ export default function VoyageList() {
           theme="dark"
           onEvents={{
             click: (params: any) => {
-              if (params.data?.voyageId) setSelectedId(params.data.voyageId);
+              if (params.data?.voyageId) {
+                setSelectedId(params.data.voyageId);
+                setSelectedVoyageId(params.data.voyageId);
+              }
             }
           }}
         />
@@ -248,16 +332,17 @@ export default function VoyageList() {
             {sortedVoyages.map(v => {
               const block = surveyBlocks.find(b => b.id === v.block_id);
               const logCount = voyageLogs.filter(l => l.voyage_id === v.id).length;
+              const isSelected = v.id === selectedId;
               return (
                 <div
                   key={v.id}
-                  onClick={() => setSelectedId(v.id)}
+                  onClick={() => { setSelectedId(v.id); setSelectedVoyageId(v.id); }}
                   className={cn(
                     'glass-card-hover p-5 cursor-pointer transition-all duration-300 relative overflow-hidden',
-                    v.id === selectedId && 'border-ocean-400/60 bg-white/10 shadow-[0_0_30px_rgba(14,124,134,0.15)]'
+                    isSelected && 'border-ocean-400/60 bg-white/10 shadow-[0_0_30px_rgba(14,124,134,0.15)]'
                   )}
                 >
-                  {v.id === selectedId && (
+                  {isSelected && (
                     <div className="absolute left-0 top-0 bottom-0 w-1 bg-gradient-to-b from-ocean-400 to-deep-500" />
                   )}
                   <div className="flex items-start justify-between mb-3">
@@ -275,7 +360,7 @@ export default function VoyageList() {
                         <span className="flex items-center gap-1"><MessageSquare className="w-3.5 h-3.5" />{logCount} 条日志</span>
                       </div>
                     </div>
-                    <ChevronRight className={cn('w-5 h-5 text-slate-500 transition-all', v.id === selectedId && 'rotate-90 text-ocean-400')} />
+                    <ChevronRight className={cn('w-5 h-5 text-slate-500 transition-all', isSelected && 'rotate-90 text-ocean-400')} />
                   </div>
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1.5">
@@ -320,21 +405,96 @@ export default function VoyageList() {
             </div>
           )}
 
-          <div className="glass-card flex flex-col overflow-hidden">
-            <div className="p-4 border-b border-white/10 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ScrollText className="w-5 h-5 text-ocean-400" />
-                <h2 className="section-title">航次日志流</h2>
-                <span className="badge border bg-ocean-500/15 text-ocean-300 border-ocean-500/30">
-                  {selectedLogs.length} 条
-                </span>
+          {/* 全局搜索结果提示 */}
+          {logKeyword.trim() && globalSearchResults.length > 0 && !globalSearchResults.every(l => l.voyage_id === selectedId) && (
+            <div className="glass-card p-3 border border-ocean-500/20 bg-ocean-500/5">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2 text-sm text-slate-300">
+                  <Search className="w-4 h-4 text-ocean-400" />
+                  <span>在其他航次中找到 <b className="text-ocean-300">{globalSearchResults.filter(l => l.voyage_id !== selectedId).length}</b> 条匹配日志</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {globalSearchResults.filter(l => l.voyage_id !== selectedId).slice(0, 3).map(log => (
+                    <button
+                      key={log.id}
+                      onClick={() => handleJumpToVoyageOfLog(log)}
+                      className="text-[11px] badge border bg-white/5 text-slate-300 hover:bg-ocean-500/20 hover:text-ocean-200 transition-colors flex items-center gap-1"
+                    >
+                      <Navigation className="w-3 h-3" />
+                      {voyages.find(v => v.id === log.voyage_id)?.name}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <button
-                onClick={() => setShowAddLog(!showAddLog)}
-                className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" />添加日志
-              </button>
+            </div>
+          )}
+
+          <div className="glass-card flex flex-col overflow-hidden">
+            <div className="p-4 border-b border-white/10 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-3">
+                <div className="flex items-center gap-2">
+                  <ScrollText className="w-5 h-5 text-ocean-400" />
+                  <h2 className="section-title">航次日志流</h2>
+                  <span className="badge border bg-ocean-500/15 text-ocean-300 border-ocean-500/30">
+                    {selectedLogs.length} / {voyageLogs.filter(l => l.voyage_id === selectedId).length} 条
+                  </span>
+                </div>
+                <button
+                  onClick={() => setShowAddLog(!showAddLog)}
+                  className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />添加日志
+                </button>
+              </div>
+
+              {/* 搜索框 */}
+              <div className="relative">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="text"
+                  value={logKeyword}
+                  onChange={(e) => setLogKeyword(e.target.value)}
+                  placeholder="搜索日志标题、内容、作者...（支持跨航次搜索）"
+                  className="input-field !pl-9 text-sm"
+                />
+                {logKeyword && (
+                  <button
+                    onClick={() => setLogKeyword('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-white/5 flex items-center justify-center text-slate-400 hover:text-white transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              {/* 类型筛选 */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <Filter className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                {logFilterOptions.map(opt => {
+                  const Icon = opt.icon;
+                  const isActive = logTypeFilter === opt.key;
+                  const count = opt.key === 'all' ? logTypeStats.all || 0 : (logTypeStats[opt.key] || 0);
+                  return (
+                    <button
+                      key={opt.key}
+                      onClick={() => setLogTypeFilter(opt.key)}
+                      className={cn(
+                        'flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition-all border',
+                        isActive
+                          ? 'bg-ocean-500/20 text-ocean-200 border-ocean-500/40'
+                          : 'bg-white/[0.02] text-slate-400 border-white/5 hover:bg-white/5 hover:text-slate-200'
+                      )}
+                    >
+                      <Icon className="w-3 h-3" />
+                      <span>{opt.label}</span>
+                      <span className={cn(
+                        'font-display',
+                        isActive ? 'text-ocean-300' : 'text-slate-600'
+                      )}>{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {showAddLog && (
@@ -370,12 +530,26 @@ export default function VoyageList() {
               </div>
             )}
 
-            <div className="flex-1 overflow-y-auto scrollbar-thin max-h-[500px]">
+            <div ref={logContainerRef} className="flex-1 overflow-y-auto scrollbar-thin max-h-[500px]">
               {selectedLogs.length === 0 ? (
                 <div className="py-16 text-center">
                   <ScrollText className="w-12 h-12 text-slate-600 mx-auto mb-3" />
-                  <p className="text-slate-500 text-sm">暂无航次日志</p>
-                  <p className="text-slate-600 text-xs mt-1">点击「添加日志」记录航次动态</p>
+                  <p className="text-slate-500 text-sm">
+                    {logKeyword.trim() || logTypeFilter !== 'all' ? '没有匹配的日志' : '暂无航次日志'}
+                  </p>
+                  <p className="text-slate-600 text-xs mt-1">
+                    {logKeyword.trim() || logTypeFilter !== 'all'
+                      ? '尝试清除筛选条件'
+                      : '点击「添加日志」记录航次动态'}
+                  </p>
+                  {(logKeyword.trim() || logTypeFilter !== 'all') && (
+                    <button
+                      onClick={() => { setLogKeyword(''); setLogTypeFilter('all'); }}
+                      className="mt-3 text-xs text-ocean-400 hover:text-ocean-300"
+                    >
+                      清除筛选
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="relative">
@@ -384,25 +558,49 @@ export default function VoyageList() {
                     {selectedLogs.map((log, idx) => {
                       const Icon = logTypeIconMap[log.type] || Info;
                       const cfg = logTypeConfig[log.type];
+                      const isHighlighted = highlightedLogId === log.id;
+                      const voyageOfLog = voyages.find(v => v.id === log.voyage_id);
                       return (
-                        <div key={log.id} className="relative pl-14 animate-fade-in-up" style={{ animationDelay: `${idx * 50}ms` }}>
+                        <div
+                          id={`log-item-${log.id}`}
+                          key={log.id}
+                          onClick={() => handleLogClick(log)}
+                          className={cn(
+                            'relative pl-14 animate-fade-in-up cursor-pointer',
+                            isHighlighted && 'ring-2 ring-ocean-400/50 rounded-xl ring-offset-2 ring-offset-abyss-dark'
+                          )}
+                          style={{ animationDelay: `${idx * 50}ms` }}
+                        >
                           <div className={cn(
                             'absolute left-0 top-0 w-11 h-11 rounded-xl flex items-center justify-center border backdrop-blur-sm',
                             cfg.color,
-                            log.type === 'warning' && 'animate-pulse-slow'
+                            log.type === 'warning' && 'animate-pulse-slow',
+                            isHighlighted && 'scale-110 ring-2 ring-ocean-400'
                           )}>
                             <Icon className="w-5 h-5" />
                           </div>
-                          <div className="glass-card-hover p-4">
+                          <div className={cn(
+                            'glass-card-hover p-4 transition-all duration-300',
+                            isHighlighted && 'bg-ocean-500/10 border-ocean-500/40'
+                          )}>
                             <div className="flex items-start justify-between mb-2 gap-3">
-                              <div className="flex-1">
+                              <div className="flex-1 min-w-0">
                                 <div className="flex items-center gap-2 mb-1 flex-wrap">
                                   <h4 className="text-white font-medium">{log.title}</h4>
                                   <span className={cn('badge border text-[10px]', cfg.color)}>
                                     {logTypeLabelMap[log.type]}
                                   </span>
+                                  {/* 跨航次搜索时显示所属航次 */}
+                                  {voyageOfLog && voyageOfLog.id !== selectedId && (
+                                    <button
+                                      onClick={(e) => { e.stopPropagation(); handleJumpToVoyageOfLog(log); }}
+                                      className="badge border bg-deep-500/20 text-deep-300 border-deep-500/30 text-[10px] flex items-center gap-1 hover:bg-deep-500/30"
+                                    >
+                                      <ZoomIn className="w-3 h-3" />{voyageOfLog.name}
+                                    </button>
+                                  )}
                                 </div>
-                                <div className="flex items-center gap-3 text-xs text-slate-500">
+                                <div className="flex items-center gap-3 text-xs text-slate-500 flex-wrap">
                                   <span className="flex items-center gap-1"><User className="w-3 h-3" />{log.author}</span>
                                   <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{formatDateTime(log.timestamp)}</span>
                                   <span className="text-ocean-400">{formatRelativeTime(log.timestamp)}</span>

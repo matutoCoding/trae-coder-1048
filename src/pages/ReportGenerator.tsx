@@ -1,18 +1,22 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
   FileText, FileSpreadsheet, File, LayoutTemplate, Database,
   Download, ChevronDown, Edit3, Save, User, Calendar, Plus,
   Trash2, CheckCircle2, AlertCircle, Eye, X, Loader2, Ship,
-  Map, FlaskConical, Activity, Printer
+  Map, FlaskConical, Activity, Printer, GripVertical, Copy,
+  History, RotateCcw, Search, HistoryIcon, Filter, Circle
 } from 'lucide-react';
 import { useAppStore } from '@/store';
 import {
   cn, formatDate, reportStatusLabel, reportStatusColor, reportTypeLabel,
-  formatArea, formatTonnage, sampleTypeLabel
+  formatArea, formatTonnage, sampleTypeLabel, formatRelativeTime
 } from '@/lib/utils';
 import { useToast } from '@/components/Toast';
 import {
-  exportReportPDF, exportReportWord, exportReportExcel, saveReportToStorage
+  exportReportPDF, exportReportWord, exportReportExcel, saveReportToStorage,
+  addReportVersion, getReportVersions, restoreReportVersion,
+  setLastVisitedReport, getLastVisitedReport, DEFAULT_REPORT_SECTIONS,
+  loadReportFromStorage, type VersionSnapshot, type ExportResult
 } from '@/lib/exportUtils';
 import type { ReportSection } from '@/types';
 
@@ -32,18 +36,76 @@ const exportOptions = [
 export default function ReportGenerator() {
   const { reports, surveyBlocks, voyages, samplingRecords, sampleAnalyses, updateReport } = useAppStore();
   const { showToast } = useToast();
-  const [selectedReportId, setSelectedReportId] = useState(reports[0]?.id || '');
-  const [activeSectionId, setActiveSectionId] = useState(reports[0]?.sections[0]?.id || '');
+
+  const [selectedReportId, setSelectedReportId] = useState<string>('');
+  const [activeSectionId, setActiveSectionId] = useState<string>('');
+  const [selectedExportSections, setSelectedExportSections] = useState<Set<string>>(new Set());
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showTemplateMenu, setShowTemplateMenu] = useState(false);
+  const [showVersions, setShowVersions] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
   const [filling, setFilling] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [versions, setVersions] = useState<VersionSnapshot[]>([]);
+  const [restoring, setRestoring] = useState(false);
+  const [, forceUpdate] = useState(0);
+
   const exportRef = useRef<HTMLDivElement>(null);
   const templateRef = useRef<HTMLDivElement>(null);
+
+  // 初始化：自动加载上次访问的报告
+  useEffect(() => {
+    const last = getLastVisitedReport();
+    const reportId = (last && reports.find(r => r.id === last)) ? last : reports[0]?.id;
+    if (reportId) {
+      setSelectedReportId(reportId);
+      setLastVisitedReport(reportId);
+      // 尝试恢复本地草稿
+      const draft = loadReportFromStorage(reportId);
+      if (draft?.data && typeof draft.data === 'object') {
+        try {
+          const d = draft.data as { sections?: ReportSection[]; title?: string };
+          if (d.sections && Array.isArray(d.sections)) {
+            updateReport(reportId, { sections: d.sections });
+          }
+          if (d.title) {
+            updateReport(reportId, { title: d.title });
+          }
+          showToast('info', '已自动恢复上次编辑内容', `保存于 ${formatDate(draft.savedAt || new Date().toISOString())}`);
+        } catch { /* noop */ }
+      }
+    }
+  }, []);
+
+  // 切换报告时
+  const handleSelectReport = useCallback((id: string) => {
+    setSelectedReportId(id);
+    setLastVisitedReport(id);
+    setSelectedExportSections(new Set());
+    setVersions(getReportVersions(id));
+  }, []);
+
+  useEffect(() => {
+    if (selectedReportId) {
+      setVersions(getReportVersions(selectedReportId));
+      const report = reports.find(r => r.id === selectedReportId);
+      if (report) setActiveSectionId(report.sections[0]?.id || '');
+    }
+  }, [selectedReportId]);
+
+  useEffect(() => {
+    const handleClick = (e: MouseEvent) => {
+      if (exportRef.current && !exportRef.current.contains(e.target as Node)) setShowExportMenu(false);
+      if (templateRef.current && !templateRef.current.contains(e.target as Node)) setShowTemplateMenu(false);
+    };
+    document.addEventListener('mousedown', handleClick);
+    return () => document.removeEventListener('mousedown', handleClick);
+  }, []);
 
   const selectedReport = reports.find(r => r.id === selectedReportId);
   const activeSection = selectedReport?.sections.find(s => s.id === activeSectionId);
@@ -72,19 +134,6 @@ export default function ReportGenerator() {
     { label: '分析结果', count: reportAnalyses.length, type: 'analysis', icon: Activity },
   ]), [reportVoyages, reportBlocks, reportSamplings, reportAnalyses]);
 
-  useEffect(() => {
-    if (selectedReport) setActiveSectionId(selectedReport.sections[0]?.id || '');
-  }, [selectedReportId]);
-
-  useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      if (exportRef.current && !exportRef.current.contains(e.target as Node)) setShowExportMenu(false);
-      if (templateRef.current && !templateRef.current.contains(e.target as Node)) setShowTemplateMenu(false);
-    };
-    document.addEventListener('mousedown', handleClick);
-    return () => document.removeEventListener('mousedown', handleClick);
-  }, []);
-
   const handleSectionContentChange = (content: string) => {
     if (!selectedReport || !activeSection) return;
     const updatedSections = selectedReport.sections.map(
@@ -106,15 +155,94 @@ export default function ReportGenerator() {
     showToast('info', '已添加新章节', '请在编辑器中填写章节标题和内容');
   };
 
+  const handleFillDefaultSections = () => {
+    if (!selectedReport) return;
+    const existingTitles = new Set(selectedReport.sections.map(s => s.title));
+    const toAdd: ReportSection[] = [];
+    let nextOrder = selectedReport.sections.length + 1;
+    DEFAULT_REPORT_SECTIONS.forEach(tpl => {
+      if (!existingTitles.has(tpl.title)) {
+        toAdd.push({
+          id: `sec-${Date.now()}-${toAdd.length}`,
+          title: tpl.title,
+          content: '',
+          order: nextOrder++,
+        });
+      }
+    });
+    if (toAdd.length === 0) {
+      showToast('info', '常用章节已全部存在', '无需补齐');
+      return;
+    }
+    updateReport(selectedReportId, { sections: [...selectedReport.sections, ...toAdd] });
+    showToast('success', `已补齐 ${toAdd.length} 个常用章节`, '可继续编辑或删除不需要的章节');
+  };
+
+  const handleCopySection = (id: string) => {
+    if (!selectedReport) return;
+    const src = selectedReport.sections.find(s => s.id === id);
+    if (!src) return;
+    const newSec: ReportSection = {
+      id: `sec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title: `${src.title}（副本）`,
+      content: src.content || '',
+      order: src.order + 0.5,
+    };
+    const updated = [...selectedReport.sections, newSec]
+      .sort((a, b) => a.order - b.order)
+      .map((s, i) => ({ ...s, order: i + 1 }));
+    updateReport(selectedReportId, { sections: updated });
+    setActiveSectionId(newSec.id);
+    showToast('success', '章节已复制', `新章节：${newSec.title}`);
+  };
+
   const handleDeleteSection = (id: string) => {
     if (!selectedReport || selectedReport.sections.length <= 1) {
       showToast('error', '无法删除', '报告至少保留一个章节');
       return;
     }
-    const remaining = selectedReport.sections.filter(s => s.id !== id);
+    const remaining = selectedReport.sections.filter(s => s.id !== id)
+      .map((s, i) => ({ ...s, order: i + 1 }));
     updateReport(selectedReportId, { sections: remaining });
+    setSelectedExportSections(prev => { const n = new Set(prev); n.delete(id); return n; });
     if (activeSectionId === id) setActiveSectionId(remaining[0]?.id || '');
     showToast('info', '章节已删除');
+  };
+
+  // 拖拽排序
+  const handleDragStart = (id: string) => {
+    setDraggingId(id);
+  };
+  const handleDragOver = (e: React.DragEvent, id: string) => {
+    e.preventDefault();
+    if (draggingId && draggingId !== id) setDragOverId(id);
+  };
+  const handleDrop = (targetId: string) => {
+    if (!selectedReport || !draggingId || draggingId === targetId) {
+      setDraggingId(null); setDragOverId(null); return;
+    }
+    const list = [...selectedReport.sections];
+    const srcIdx = list.findIndex(s => s.id === draggingId);
+    const tgtIdx = list.findIndex(s => s.id === targetId);
+    if (srcIdx < 0 || tgtIdx < 0) return;
+    const [moved] = list.splice(srcIdx, 1);
+    list.splice(tgtIdx, 0, moved);
+    const reordered = list.map((s, i) => ({ ...s, order: i + 1 }));
+    updateReport(selectedReportId, { sections: reordered });
+    setDraggingId(null); setDragOverId(null);
+    showToast('info', '章节顺序已更新');
+  };
+  const handleDragEnd = () => {
+    setDraggingId(null); setDragOverId(null);
+  };
+
+  // 章节多选用于导出
+  const toggleExportSection = (id: string) => {
+    setSelectedExportSections(prev => {
+      const n = new Set(prev);
+      if (n.has(id)) n.delete(id); else n.add(id);
+      return n;
+    });
   };
 
   const handleStartEditTitle = () => {
@@ -122,7 +250,6 @@ export default function ReportGenerator() {
     setDraftTitle(selectedReport.title);
     setEditingTitle(true);
   };
-
   const handleSaveTitle = () => {
     if (!selectedReport || !draftTitle.trim()) return;
     updateReport(selectedReportId, { title: draftTitle.trim() });
@@ -134,13 +261,27 @@ export default function ReportGenerator() {
     setSaving(true);
     await new Promise(r => setTimeout(r, 600));
     updateReport(selectedReportId, { status: 'draft' });
-    const ok = saveReportToStorage(selectedReportId, selectedReport);
+    saveReportToStorage(selectedReportId, selectedReport);
+    const version = addReportVersion(selectedReportId, selectedReport);
+    setVersions(getReportVersions(selectedReportId));
     setSaving(false);
-    if (ok) {
-      showToast('success', '草稿已保存', `${selectedReport.title} · ${formatDate(new Date().toISOString())}`);
+    showToast('success', '草稿已保存', `${selectedReport.title} · ${formatDate(version.timestamp)}`);
+  };
+
+  const handleRestoreVersion = async (versionId: string) => {
+    if (!selectedReport) return;
+    setRestoring(true);
+    await new Promise(r => setTimeout(r, 400));
+    const sections = restoreReportVersion(selectedReportId, versionId);
+    if (sections) {
+      const renumbered = sections.map((s, i) => ({ ...s, order: i + 1 }));
+      updateReport(selectedReportId, { sections: renumbered });
+      showToast('success', '已恢复历史版本', `共 ${renumbered.length} 个章节`);
     } else {
-      showToast('error', '保存失败', '本地存储不可用，请稍后重试');
+      showToast('error', '恢复失败', '版本数据已损坏或过期');
     }
+    setRestoring(false);
+    setShowVersions(false);
   };
 
   const handleFillData = async (sourceType?: string) => {
@@ -174,15 +315,17 @@ export default function ReportGenerator() {
     if (!sourceType || sourceType === 'sampling') {
       const target = newSections.length > 2 ? newSections[2] : (newSections[1] || newSections[0]);
       const idx = newSections.indexOf(target);
-      const typeStats: Record<string, number> = {};
-      reportSamplings.forEach(s => { typeStats[s.sample_type] = (typeStats[s.sample_type] || 0) + 1; });
-      newSections[idx] = {
-        ...target,
-        title: target.title || '三、海底取样情况',
-        content: `本次勘查共获取海底样品 ${reportSamplings.length} 件，总重量约 ${reportSamplings.reduce((s, x) => s + x.weight_kg, 0).toFixed(0)} kg。\n\n按类型统计：\n${Object.entries(typeStats).map(([t, c]) =>
-          `• ${sampleTypeLabel[t] || t}：${c} 件`
-        ).join('\n')}\n\n已完成分析测试：${reportAnalyses.length} 件`
-      };
+      if (idx >= 0) {
+        const typeStats: Record<string, number> = {};
+        reportSamplings.forEach(s => { typeStats[s.sample_type] = (typeStats[s.sample_type] || 0) + 1; });
+        newSections[idx] = {
+          ...target,
+          title: target.title || '三、海底取样情况',
+          content: `本次勘查共获取海底样品 ${reportSamplings.length} 件，总重量约 ${reportSamplings.reduce((s, x) => s + x.weight_kg, 0).toFixed(0)} kg。\n\n按类型统计：\n${Object.entries(typeStats).map(([t, c]) =>
+            `• ${sampleTypeLabel[t] || t}：${c} 件`
+          ).join('\n')}\n\n已完成分析测试：${reportAnalyses.length} 件`
+        };
+      }
     }
     if (!sourceType || sourceType === 'analysis') {
       const lastIdx = newSections.length - 1;
@@ -216,16 +359,18 @@ export default function ReportGenerator() {
         voyages,
         samplings: samplingRecords,
         analyses: sampleAnalyses,
+        selectedSectionIds: selectedExportSections.size > 0 ? [...selectedExportSections] : undefined,
       };
-      let ok = false;
-      if (type === 'pdf') { ok = exportReportPDF(data); }
-      else if (type === 'word') { ok = exportReportWord(data); }
-      else if (type === 'excel') { ok = exportReportExcel(data); }
+      let result: ExportResult | null = null;
+      if (type === 'pdf') result = exportReportPDF(data);
+      else if (type === 'word') result = exportReportWord(data);
+      else if (type === 'excel') result = exportReportExcel(data);
       setExporting(null);
-      if (ok) {
+      if (result && result.ok) {
+        const rangeMsg = selectedExportSections.size > 0 ? `（节选 ${selectedExportSections.size} 章）` : '';
         showToast('success',
-          type === 'pdf' ? 'PDF 已打开' : `${type === 'word' ? 'Word' : 'Excel'} 已开始下载`,
-          type === 'pdf' ? '请在打印对话框中选择「另存为PDF」' : '文件将自动保存到您的下载目录'
+          type === 'pdf' ? 'PDF 已打开，请在打印框中另存' : `${type === 'word' ? 'Word' : 'Excel'} 文件已开始下载`,
+          `${result.filename} ${result.size} ${rangeMsg}`
         );
       }
     } catch (e) {
@@ -244,14 +389,21 @@ export default function ReportGenerator() {
     if (!selectedReport) return '';
     const blocksHtml = reportBlocks.map(b => `<li>${b.name}（${b.code}） - ${formatArea(b.area_km2)}，${b.depth_range}</li>`).join('');
     const voyagesHtml = reportVoyages.map(v => `<li>${v.name}（${v.vessel}） - ${v.start_date} ~ ${v.end_date}</li>`).join('');
-    const sectionsHtml = selectedReport.sections
+    const previewSections = selectedReport.sections
+      .slice()
       .sort((a, b) => a.order - b.order)
+      .filter(s => selectedExportSections.size === 0 || selectedExportSections.has(s.id));
+    const sectionsHtml = previewSections
       .map(s => `<section style="margin:20px 0"><h3 style="color:#0E7C86;font-size:16px;margin:0 0 10px;border-bottom:1px solid rgba(14,124,134,0.3);padding-bottom:6px;">${s.title}</h3><div style="font-size:13px;line-height:1.8;color:#CBD5E1;white-space:pre-wrap;">${s.content || '<span style="color:#64748B;font-style:italic">（暂无内容）</span>'}</div></section>`)
       .join('');
+    const rangeTag = selectedExportSections.size > 0
+      ? `<div style="display:inline-block;padding:3px 14px;background:rgba(14,124,134,0.15);border:1px solid rgba(14,124,134,0.3);border-radius:14px;font-size:11px;color:#5CB5D1;margin-bottom:12px;">预览范围：已选 ${selectedExportSections.size} / ${selectedReport.sections.length} 章</div>`
+      : '';
     return `
 <div style="font-family:'Noto Sans SC',sans-serif;color:#E2E8F0;padding:32px;max-width:760px;margin:0 auto;">
   <div style="text-align:center;padding:24px 0 32px;border-bottom:2px solid rgba(14,124,134,0.4);margin-bottom:28px;">
     <div style="color:#0E7C86;font-size:12px;letter-spacing:4px;margin-bottom:16px;">大洋矿产资源研究开发协会 · DEEP SEA EXPLORATION</div>
+    ${rangeTag}
     <h1 style="font-size:28px;font-weight:700;color:#F1F5F9;margin:0 0 12px;">${selectedReport.title}</h1>
     <div style="display:inline-block;padding:4px 16px;background:rgba(14,124,134,0.2);border:1px solid rgba(14,124,134,0.4);border-radius:20px;font-size:12px;color:#5CB5D1;">${reportTypeLabel[selectedReport.type]}</div>
     <div style="margin-top:16px;font-size:12px;color:#94A3B8;line-height:1.9;">
@@ -282,7 +434,7 @@ export default function ReportGenerator() {
     本报告由深海采矿勘查系统自动生成 · DeepSea Mining Explorer
   </div>
 </div>`;
-  }, [selectedReport, reportBlocks, reportVoyages, reportSamplings, reportAnalyses]);
+  }, [selectedReport, reportBlocks, reportVoyages, reportSamplings, reportAnalyses, selectedExportSections]);
 
   return (
     <div className="flex flex-col gap-4 min-h-[calc(100vh-8rem)]">
@@ -293,6 +445,14 @@ export default function ReportGenerator() {
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <button
+            onClick={() => { setShowVersions(true); setVersions(getReportVersions(selectedReportId)); }}
+            disabled={!selectedReport}
+            className="btn-secondary flex items-center gap-2 disabled:opacity-60"
+          >
+            <History className="w-4 h-4" /><span>保存历史</span>
+            {versions.length > 0 && <span className="badge bg-ocean-500/20 text-ocean-300 !px-1.5 !py-0 text-[10px]">{versions.length}</span>}
+          </button>
+          <button
             onClick={handleSaveDraft}
             disabled={saving || !selectedReport}
             className="btn-secondary flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
@@ -301,11 +461,11 @@ export default function ReportGenerator() {
             <span>{saving ? '保存中...' : '保存草稿'}</span>
           </button>
           <button
-            onClick={() => { setShowPreview(true); showToast('info', '预览模式已打开'); }}
+            onClick={() => { setShowPreview(true); showToast('info', '预览模式已打开', selectedExportSections.size > 0 ? `预览范围：${selectedExportSections.size} 章` : '预览全部章节'); }}
             disabled={!selectedReport}
             className="btn-secondary flex items-center gap-2 disabled:opacity-60"
           >
-            <Eye className="w-4 h-4" /><span>预览</span>
+            <Eye className="w-4 h-4" /><span>预览{selectedExportSections.size > 0 ? `(${selectedExportSections.size})` : ''}</span>
           </button>
           <div ref={exportRef} className="relative">
             <button
@@ -314,11 +474,14 @@ export default function ReportGenerator() {
               className="btn-primary flex items-center gap-2 disabled:opacity-60"
             >
               {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-              <span>{exporting ? '导出中...' : '导出报告'}</span>
+              <span>{exporting ? '导出中...' : selectedExportSections.size > 0 ? `导出(${selectedExportSections.size}章)` : '导出报告'}</span>
               <ChevronDown className={cn('w-4 h-4 transition-transform', showExportMenu && 'rotate-180')} />
             </button>
             {showExportMenu && (
-              <div className="absolute right-0 mt-2 w-56 glass-card p-1.5 z-50 animate-fade-in-up shadow-2xl">
+              <div className="absolute right-0 mt-2 w-60 glass-card p-1.5 z-50 animate-fade-in-up shadow-2xl">
+                <div className="px-3 py-1.5 text-[10px] text-slate-500 uppercase tracking-wider border-b border-white/5 mb-1">
+                  {selectedExportSections.size > 0 ? `导出已选 ${selectedExportSections.size} 个章节` : '导出全部章节'}
+                </div>
                 {exportOptions.map(opt => {
                   const Icon = opt.icon;
                   return (
@@ -345,22 +508,24 @@ export default function ReportGenerator() {
         <div className="col-span-12 lg:col-span-3 glass-card flex flex-col overflow-hidden">
           <div className="p-4 border-b border-white/10">
             <h2 className="section-title flex items-center gap-2"><FileText className="w-4 h-4 text-ocean-400" />报告列表</h2>
-            <p className="text-xs text-slate-500 mt-1">共 {reports.length} 份报告</p>
+            <p className="text-xs text-slate-500 mt-1">共 {reports.length} 份报告 · 自动恢复上次编辑</p>
           </div>
           <div className="flex-1 overflow-y-auto scrollbar-thin p-3 space-y-2">
             {reports.map(report => {
               const isSelected = report.id === selectedReportId;
+              const lastEdit = versions.find(v => v.id);
               return (
                 <button
                   key={report.id}
-                  onClick={() => setSelectedReportId(report.id)}
+                  onClick={() => handleSelectReport(report.id)}
                   className={cn(
-                    'w-full text-left p-3.5 rounded-xl border transition-all duration-300',
+                    'w-full text-left p-3.5 rounded-xl border transition-all duration-300 relative overflow-hidden',
                     isSelected
                       ? 'bg-gradient-to-br from-ocean-500/20 to-deep-500/15 border-ocean-500/40 shadow-[0_0_20px_rgba(14,124,134,0.15)]'
                       : 'bg-white/[0.02] border-white/5 hover:bg-white/5 hover:border-white/15'
                   )}
                 >
+                  {isSelected && <div className="absolute left-0 top-0 bottom-0 w-1 bg-gradient-to-b from-ocean-400 to-deep-400 rounded-l-xl" />}
                   <h3 className={cn('font-medium text-sm line-clamp-2 leading-snug mb-2', isSelected ? 'text-white' : 'text-slate-200')}>{report.title}</h3>
                   <div className="flex flex-wrap gap-1.5 mb-2.5">
                     <span className="badge border bg-ocean-500/15 text-ocean-300 border-ocean-500/30">{reportTypeLabel[report.type]}</span>
@@ -369,6 +534,10 @@ export default function ReportGenerator() {
                   <div className="flex items-center gap-3 text-xs text-slate-500">
                     <span className="flex items-center gap-1"><User className="w-3 h-3" />{report.author}</span>
                     <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{formatDate(report.updated_date)}</span>
+                  </div>
+                  <div className="flex items-center gap-1 mt-2 text-[10px] text-ocean-400/80">
+                    <HistoryIcon className="w-3 h-3" />
+                    <span>{report.sections.length} 章 · {report.voyage_ids.length} 航次</span>
                   </div>
                 </button>
               );
@@ -398,35 +567,93 @@ export default function ReportGenerator() {
                   <span className={cn('badge border shrink-0', reportStatusColor[selectedReport.status])}>
                     <StatusBadgeIcon status={selectedReport.status} />{reportStatusLabel[selectedReport.status]}
                   </span>
+                  <span className="text-[10px] text-slate-500 shrink-0">
+                    {selectedExportSections.size > 0
+                      ? `已选 ${selectedExportSections.size}/${selectedReport.sections.length} 章导出`
+                      : `${selectedReport.sections.length} 个章节`}
+                  </span>
                 </div>
-                <button onClick={handleAddSection} className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5 shrink-0">
-                  <Plus className="w-3.5 h-3.5" />添加章节
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button onClick={handleFillDefaultSections} className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5">
+                    <LayoutTemplate className="w-3.5 h-3.5" />补齐常用章节
+                  </button>
+                  <button onClick={handleAddSection} className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5" />添加章节
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 flex min-h-0">
-                <div className="w-52 border-r border-white/10 flex flex-col shrink-0">
-                  <div className="p-3 border-b border-white/10"><span className="data-label">章节导航</span></div>
+                <div className="w-60 border-r border-white/10 flex flex-col shrink-0">
+                  <div className="p-3 border-b border-white/10 flex items-center justify-between">
+                    <span className="data-label">章节导航</span>
+                    {selectedExportSections.size > 0 && (
+                      <button onClick={() => setSelectedExportSections(new Set())} className="text-[10px] text-ocean-400 hover:text-ocean-300">清除筛选</button>
+                    )}
+                  </div>
+                  <div className="text-[10px] text-slate-500 px-3 py-1.5 border-b border-white/5 flex items-center gap-1">
+                    <Filter className="w-3 h-3" />点击 ⬤ 多选后可按范围导出 · 拖拽 ≡ 排序
+                  </div>
                   <div className="flex-1 overflow-y-auto scrollbar-thin p-2 space-y-1">
-                    {selectedReport.sections.map(section => {
+                    {selectedReport.sections
+                      .slice()
+                      .sort((a, b) => a.order - b.order)
+                      .map(section => {
                       const isActive = section.id === activeSectionId;
+                      const isSelected = selectedExportSections.has(section.id);
                       return (
-                        <div key={section.id} className="group">
+                        <div
+                          key={section.id}
+                          draggable
+                          onDragStart={() => handleDragStart(section.id)}
+                          onDragOver={(e) => handleDragOver(e, section.id)}
+                          onDrop={() => handleDrop(section.id)}
+                          onDragEnd={handleDragEnd}
+                          className={cn(
+                            'group flex items-center gap-1.5 px-2 py-1.5 rounded-lg cursor-move transition-all duration-200 border',
+                            dragOverId === section.id && draggingId !== section.id
+                              ? 'bg-ocean-500/10 border-ocean-500/40 border-dashed'
+                              : isActive
+                              ? 'bg-ocean-500/15 text-ocean-200 border-ocean-500/20'
+                              : 'text-slate-400 hover:bg-white/5 hover:text-slate-200 border-transparent',
+                            draggingId === section.id && 'opacity-50'
+                          )}
+                        >
+                          <GripVertical className="w-3 h-3 text-slate-600 shrink-0 group-hover:text-slate-400 transition-colors" />
                           <button
-                            onClick={() => setActiveSectionId(section.id)}
-                            className={cn(
-                              'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-sm transition-all duration-200',
-                              isActive
-                                ? 'bg-ocean-500/15 text-ocean-200 border border-ocean-500/20'
-                                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200 border border-transparent'
-                            )}
+                            onClick={(e) => { e.stopPropagation(); toggleExportSection(section.id); forceUpdate(n => n + 1); }}
+                            className="shrink-0 transition-colors"
+                            title="选择该章节用于导出"
                           >
-                            <span className="truncate">{section.title}</span>
-                            <Trash2
-                              onClick={(e) => { e.stopPropagation(); handleDeleteSection(section.id); }}
-                              className="w-3.5 h-3.5 text-slate-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all shrink-0"
+                            <Circle
+                              className={cn(
+                                'w-3 h-3 transition-all',
+                                isSelected ? 'fill-ocean-400 text-ocean-400' : 'text-slate-600 group-hover:text-slate-400'
+                              )}
                             />
                           </button>
+                          <button
+                            onClick={() => setActiveSectionId(section.id)}
+                            className="flex-1 text-left text-sm truncate"
+                          >
+                            {section.title}
+                          </button>
+                          <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                            <button
+                              onClick={(e) => { e.stopPropagation(); handleCopySection(section.id); }}
+                              className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-slate-500 hover:text-ocean-400 transition-colors"
+                              title="复制章节"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={(e) => { e.stopPropagation(); handleDeleteSection(section.id); }}
+                              className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-slate-500 hover:text-red-400 transition-colors"
+                              title="删除章节"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -440,10 +667,21 @@ export default function ReportGenerator() {
                         <div>
                           <h3 className="font-medium text-white">{activeSection.title}</h3>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            {activeSection.content ? `${activeSection.content.length} 字符 · 最后编辑已同步` : '空白章节，开始编辑...'}
+                            {activeSection.content
+                              ? `${activeSection.content.length} 字符 · 编辑已同步至状态`
+                              : '空白章节，开始编辑...'}
                           </p>
                         </div>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => handleCopySection(activeSection.id)}
+                            className="w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-slate-400 hover:text-ocean-400 hover:border-ocean-500/30 transition-colors"
+                            title="复制该章节"
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                        </div>
                       </div>
                       <div className="flex-1 overflow-y-auto scrollbar-thin p-4">
                         <textarea
@@ -490,6 +728,9 @@ export default function ReportGenerator() {
                   </div>
                 )}
               </div>
+              <button onClick={handleFillDefaultSections} className="w-full text-xs text-ocean-400 hover:text-ocean-300 flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5" />一键补齐 9 个常用章节（项目概况、航次、取样、评估等）
+              </button>
             </div>
 
             <div className="divider" />
@@ -546,6 +787,10 @@ export default function ReportGenerator() {
                   );
                 })}
               </div>
+              <div className="text-[10px] text-slate-500 leading-relaxed px-1">
+                文件名自动包含：报告标题_首个航次名_当前日期
+                {selectedExportSections.size > 0 && <div className="mt-1 text-ocean-400">当前已选 {selectedExportSections.size} 个章节用于导出</div>}
+              </div>
             </div>
 
             {selectedReport && (
@@ -559,6 +804,12 @@ export default function ReportGenerator() {
                     <div className="flex justify-between text-xs"><span className="text-slate-500">更新日期</span><span className="text-slate-300">{formatDate(selectedReport.updated_date)}</span></div>
                     <div className="flex justify-between text-xs"><span className="text-slate-500">章节数</span><span className="text-slate-300">{selectedReport.sections.length}</span></div>
                     <div className="flex justify-between text-xs"><span className="text-slate-500">关联航次</span><span className="text-slate-300">{selectedReport.voyage_ids.length}</span></div>
+                    {versions.length > 0 && (
+                      <div className="flex justify-between text-xs pt-1.5 border-t border-white/5">
+                        <span className="text-ocean-400 flex items-center gap-1"><HistoryIcon className="w-3 h-3" />保存次数</span>
+                        <span className="text-ocean-300">{versions.length} 次</span>
+                      </div>
+                    )}
                   </div>
                 </div>
               </>
@@ -567,6 +818,7 @@ export default function ReportGenerator() {
         </div>
       </div>
 
+      {/* 预览 */}
       {showPreview && selectedReport && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm animate-fade-in-up p-4">
           <div className="w-full max-w-4xl max-h-[90vh] glass-card flex flex-col overflow-hidden shadow-2xl">
@@ -575,6 +827,11 @@ export default function ReportGenerator() {
                 <Eye className="w-5 h-5 text-ocean-400" />
                 <h2 className="section-title">报告预览</h2>
                 <span className={cn('badge border', reportStatusColor[selectedReport.status])}>{reportStatusLabel[selectedReport.status]}</span>
+                {selectedExportSections.size > 0 && (
+                  <span className="badge border bg-ocean-500/20 text-ocean-300 border-ocean-500/30">
+                    已选 {selectedExportSections.size} 章
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button onClick={() => handleExport('pdf')} className="btn-secondary !py-1.5 !px-3 text-xs flex items-center gap-1.5">
@@ -586,6 +843,68 @@ export default function ReportGenerator() {
               </div>
             </div>
             <div className="flex-1 overflow-y-auto scrollbar-thin bg-gradient-to-br from-[#0B1220] to-[#0F172A]" dangerouslySetInnerHTML={{ __html: previewHtml }} />
+          </div>
+        </div>
+      )}
+
+      {/* 保存历史 */}
+      {showVersions && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm animate-fade-in-up p-4">
+          <div className="w-full max-w-md glass-card flex flex-col overflow-hidden shadow-2xl">
+            <div className="p-4 border-b border-white/10 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <History className="w-5 h-5 text-ocean-400" />
+                <h2 className="section-title">保存历史 · 最近 {versions.length} 次</h2>
+              </div>
+              <button onClick={() => setShowVersions(false)} className="w-9 h-9 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 transition-colors">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto scrollbar-thin max-h-[60vh]">
+              {versions.length === 0 ? (
+                <div className="p-8 text-center text-slate-500 text-sm">
+                  <HistoryIcon className="w-10 h-10 mx-auto mb-3 opacity-40" />
+                  <p>暂无保存记录</p>
+                  <p className="text-xs mt-1">点击「保存草稿」按钮以创建版本</p>
+                </div>
+              ) : (
+                <div className="p-3 space-y-2">
+                  {versions.map((v, idx) => (
+                    <div
+                      key={v.id}
+                      className={cn(
+                        'flex items-center gap-3 p-3 rounded-xl border transition-all group',
+                        idx === 0 ? 'bg-ocean-500/10 border-ocean-500/20' : 'bg-white/[0.02] border-white/5 hover:bg-white/5'
+                      )}
+                    >
+                      <div className={cn(
+                        'w-10 h-10 rounded-lg flex items-center justify-center shrink-0',
+                        idx === 0 ? 'bg-ocean-500/20' : 'bg-white/5'
+                      )}>
+                        <Save className={cn('w-4 h-4', idx === 0 ? 'text-ocean-400' : 'text-slate-500')} />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium text-slate-200 truncate">{v.title}</span>
+                          {idx === 0 && <span className="badge bg-ocean-500/20 text-ocean-300 !px-1.5 !py-0 text-[10px]">最新</span>}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-3 flex-wrap">
+                          <span>{formatDate(v.timestamp)} {formatRelativeTime(v.timestamp)}</span>
+                          <span>{v.sectionCount} 章 · {v.totalChars} 字</span>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => handleRestoreVersion(v.id)}
+                        disabled={restoring}
+                        className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 hover:bg-ocean-500/15 hover:border-ocean-500/30 text-xs text-slate-300 hover:text-ocean-200 transition-all disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />恢复
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
