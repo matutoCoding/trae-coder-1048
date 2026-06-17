@@ -1,0 +1,148 @@
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@300;400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: 'Noto Sans SC', system-ui, sans-serif;
+  line-height: 1.6;
+  font-weight: 400;
+  color: #E2E8F0;
+  background-color: #0B1220;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  width: 100%;
+}
+
+body {
+  background: linear-gradient(135deg, #0B1220 0%, #0F172A 50%, #0A2540 100%);
+  background-attachment: fixed;
+}
+
+@layer components {
+  .glass-card {
+    @apply bg-white/5 backdrop-blur-xl border border-white/10 rounded-xl;
+  }
+
+  .glass-card-hover {
+    @apply glass-card transition-all duration-300 hover:bg-white/10 hover:border-ocean-500/30 hover:shadow-[0_0_30px_rgba(14,124,134,0.15)] hover:-translate-y-0.5;
+  }
+
+  .btn-primary {
+    @apply bg-gradient-to-r from-ocean-500 to-deep-500 text-white font-medium px-4 py-2 rounded-lg
+           transition-all duration-300 hover:shadow-[0_0_20px_rgba(37,99,235,0.4)]
+           hover:from-ocean-400 hover:to-deep-400 active:scale-95;
+  }
+
+  .btn-secondary {
+    @apply bg-white/5 border border-white/15 text-slate-200 font-medium px-4 py-2 rounded-lg
+           transition-all duration-300 hover:bg-white/10 hover:border-ocean-500/40;
+  }
+
+  .nav-item {
+    @apply flex items-center gap-3 px-4 py-3 rounded-lg text-slate-300
+           transition-all duration-300 hover:bg-white/5 hover:text-white;
+  }
+
+  .nav-item-active {
+    @apply bg-gradient-to-r from-ocean-500/20 to-deep-500/10 text-white border-l-2 border-ocean-400;
+  }
+
+  .stat-card {
+    @apply glass-card-hover p-5 relative overflow-hidden;
+  }
+
+  .section-title {
+    @apply font-display text-lg font-semibold text-white tracking-wide;
+  }
+
+  .data-label {
+    @apply text-xs text-slate-400 uppercase tracking-wider;
+  }
+
+  .data-value {
+    @apply font-display text-2xl font-bold text-white;
+  }
+
+  .badge {
+    @apply inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium;
+  }
+
+  .input-field {
+    @apply w-full bg-abyss-light/50 border border-white/10 rounded-lg px-4 py-2.5
+           text-white placeholder-slate-500 focus:outline-none focus:border-ocean-500/50
+           focus:ring-1 focus:ring-ocean-500/30 transition-all duration-200;
+  }
+
+  .table-row-hover {
+    @apply transition-colors duration-200 hover:bg-white/5;
+  }
+
+  .divider {
+    @apply h-px bg-gradient-to-r from-transparent via-white/10 to-transparent;
+  }
+}
+
+@layer utilities {
+  .text-gradient-ocean {
+    @apply bg-gradient-to-r from-ocean-300 via-ocean-400 to-deep-400 bg-clip-text text-transparent;
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(14, 124, 134, 0.3) transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: rgba(14, 124, 134, 0.3);
+    border-radius: 3px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background: rgba(14, 124, 134, 0.5);
+  }
+
+  .grid-bg {
+    background-image:
+      linear-gradient(rgba(14, 124, 134, 0.06) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(14, 124, 134, 0.06) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+}
+
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in-up {
+  animation: fadeInUp 0.6s ease-out forwards;
+}
