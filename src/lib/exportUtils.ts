@@ -10,7 +10,13 @@ export interface VersionSnapshot {
   totalChars: number;
 }
 
+export interface RestoredVersion {
+  title: string;
+  sections: ReportSection[];
+}
+
 const MAX_VERSIONS = 10;
+const AUTOSAVE_KEY = 'report_autosave_';
 
 export function getReportVersions(reportId: string): VersionSnapshot[] {
   try {
@@ -41,10 +47,41 @@ export function addReportVersion(reportId: string, report: Report): VersionSnaps
   return snap;
 }
 
-export function restoreReportVersion(reportId: string, versionId: string): ReportSection[] | null {
+export function restoreReportVersion(reportId: string, versionId: string): RestoredVersion | null {
   const versions = getReportVersions(reportId);
   const v = versions.find(x => x.id === versionId);
-  return v ? v.sections : null;
+  if (!v) return null;
+  return {
+    title: v.title,
+    sections: v.sections,
+  };
+}
+
+export function autosaveReport(reportId: string, data: { title: string; sections: ReportSection[] }) {
+  try {
+    localStorage.setItem(AUTOSAVE_KEY + reportId, JSON.stringify({
+      title: data.title,
+      sections: data.sections,
+      savedAt: new Date().toISOString()
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getAutosavedReport(reportId: string): { title: string; sections: ReportSection[]; savedAt: string } | null {
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_KEY + reportId);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function clearAutosave(reportId: string) {
+  try { localStorage.removeItem(AUTOSAVE_KEY + reportId); } catch { /* noop */ }
 }
 
 export function setLastVisitedReport(reportId: string) {

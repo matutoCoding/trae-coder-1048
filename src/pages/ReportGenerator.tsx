@@ -16,7 +16,8 @@ import {
   exportReportPDF, exportReportWord, exportReportExcel, saveReportToStorage,
   addReportVersion, getReportVersions, restoreReportVersion,
   setLastVisitedReport, getLastVisitedReport, DEFAULT_REPORT_SECTIONS,
-  loadReportFromStorage, type VersionSnapshot, type ExportResult
+  loadReportFromStorage, autosaveReport, getAutosavedReport, clearAutosave,
+  type VersionSnapshot, type ExportResult, type RestoredVersion
 } from '@/lib/exportUtils';
 import type { ReportSection } from '@/types';
 
@@ -54,18 +55,32 @@ export default function ReportGenerator() {
   const [versions, setVersions] = useState<VersionSnapshot[]>([]);
   const [restoring, setRestoring] = useState(false);
   const [, forceUpdate] = useState(0);
+  const [autosaveIndicator, setAutosaveIndicator] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const exportRef = useRef<HTMLDivElement>(null);
   const templateRef = useRef<HTMLDivElement>(null);
 
-  // 初始化：自动加载上次访问的报告
+  // 初始化：自动加载上次访问的报告，并检查实时自动保存
   useEffect(() => {
     const last = getLastVisitedReport();
     const reportId = (last && reports.find(r => r.id === last)) ? last : reports[0]?.id;
     if (reportId) {
       setSelectedReportId(reportId);
       setLastVisitedReport(reportId);
-      // 尝试恢复本地草稿
+
+      // 优先加载实时自动保存（最新）
+      const autosaved = getAutosavedReport(reportId);
+      if (autosaved) {
+        try {
+          const renumbered = autosaved.sections.map((s, i) => ({ ...s, order: i + 1 }));
+          updateReport(reportId, { title: autosaved.title, sections: renumbered });
+          showToast('info', '已恢复上次未保存的编辑内容', `自动保存于 ${formatDate(autosaved.savedAt)} ${formatRelativeTime(autosaved.savedAt)}`);
+          return;
+        } catch { /* noop */ }
+      }
+
+      // 再尝试恢复手动保存的草稿
       const draft = loadReportFromStorage(reportId);
       if (draft?.data && typeof draft.data === 'object') {
         try {
@@ -82,22 +97,6 @@ export default function ReportGenerator() {
     }
   }, []);
 
-  // 切换报告时
-  const handleSelectReport = useCallback((id: string) => {
-    setSelectedReportId(id);
-    setLastVisitedReport(id);
-    setSelectedExportSections(new Set());
-    setVersions(getReportVersions(id));
-  }, []);
-
-  useEffect(() => {
-    if (selectedReportId) {
-      setVersions(getReportVersions(selectedReportId));
-      const report = reports.find(r => r.id === selectedReportId);
-      if (report) setActiveSectionId(report.sections[0]?.id || '');
-    }
-  }, [selectedReportId]);
-
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       if (exportRef.current && !exportRef.current.contains(e.target as Node)) setShowExportMenu(false);
@@ -109,6 +108,76 @@ export default function ReportGenerator() {
 
   const selectedReport = reports.find(r => r.id === selectedReportId);
   const activeSection = selectedReport?.sections.find(s => s.id === activeSectionId);
+
+  // 获取当前有效标题（编辑中或已保存）
+  const getCurrentTitle = useCallback(() => {
+    if (editingTitle && draftTitle.trim()) return draftTitle.trim();
+    return selectedReport?.title || '';
+  }, [editingTitle, draftTitle, selectedReport]);
+
+  // 防抖自动保存
+  const triggerAutosave = useCallback(() => {
+    if (!selectedReportId || !selectedReport) return;
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    setAutosaveIndicator('saving');
+    autosaveTimerRef.current = setTimeout(() => {
+      const title = getCurrentTitle();
+      const ok = autosaveReport(selectedReportId, {
+        title,
+        sections: selectedReport.sections,
+      });
+      setAutosaveIndicator(ok ? 'saved' : 'idle');
+      setTimeout(() => setAutosaveIndicator('idle'), 1500);
+    }, 1000);
+  }, [selectedReportId, selectedReport, getCurrentTitle]);
+
+  // 编辑内容变化时触发自动保存
+  useEffect(() => {
+    if (selectedReport?.sections.length) triggerAutosave();
+  }, [selectedReport?.sections, triggerAutosave]);
+
+  // 编辑标题时也触发自动保存
+  useEffect(() => {
+    if (editingTitle && draftTitle) triggerAutosave();
+  }, [draftTitle, editingTitle, triggerAutosave]);
+
+  // 页面关闭前自动保存
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (selectedReportId && selectedReport) {
+        const title = getCurrentTitle();
+        autosaveReport(selectedReportId, { title, sections: selectedReport.sections });
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [selectedReportId, selectedReport, getCurrentTitle]);
+
+  // 切换报告时
+  const handleSelectReport = useCallback((id: string) => {
+    if (selectedReportId && selectedReportId !== id && selectedReport) {
+      // 切换前先自动保存当前
+      const title = getCurrentTitle();
+      autosaveReport(selectedReportId, { title, sections: selectedReport.sections });
+    }
+    setSelectedReportId(id);
+    setLastVisitedReport(id);
+    setSelectedExportSections(new Set());
+    setVersions(getReportVersions(id));
+    // 检查新报告是否有自动保存
+    const autosaved = getAutosavedReport(id);
+    if (autosaved) {
+      showToast('info', '该报告有未保存的编辑内容', `自动保存于 ${formatRelativeTime(autosaved.savedAt)}`);
+    }
+  }, [selectedReportId, selectedReport, getCurrentTitle, showToast]);
+
+  useEffect(() => {
+    if (selectedReportId) {
+      setVersions(getReportVersions(selectedReportId));
+      const report = reports.find(r => r.id === selectedReportId);
+      if (report) setActiveSectionId(report.sections[0]?.id || '');
+    }
+  }, [selectedReportId]);
 
   const reportVoyages = useMemo(
     () => voyages.filter(v => selectedReport?.voyage_ids.includes(v.id)),
@@ -260,23 +329,53 @@ export default function ReportGenerator() {
     if (!selectedReport) return;
     setSaving(true);
     await new Promise(r => setTimeout(r, 600));
+
+    // 先保存正在编辑的标题
+    let finalTitle = selectedReport.title;
+    if (editingTitle && draftTitle.trim()) {
+      finalTitle = draftTitle.trim();
+      updateReport(selectedReportId, { title: finalTitle });
+      setEditingTitle(false);
+    }
+
+    // 构建完整报告（含最新标题）用于保存
+    const reportToSave = {
+      ...selectedReport,
+      title: finalTitle,
+      status: 'draft' as const,
+    };
+
     updateReport(selectedReportId, { status: 'draft' });
-    saveReportToStorage(selectedReportId, selectedReport);
-    const version = addReportVersion(selectedReportId, selectedReport);
+    saveReportToStorage(selectedReportId, reportToSave);
+    const version = addReportVersion(selectedReportId, reportToSave);
     setVersions(getReportVersions(selectedReportId));
+
+    // 保存成功后清除自动保存
+    clearAutosave(selectedReportId);
+
     setSaving(false);
-    showToast('success', '草稿已保存', `${selectedReport.title} · ${formatDate(version.timestamp)}`);
+    showToast('success', '草稿已保存', `${finalTitle} · ${formatDate(version.timestamp)} · ${version.sectionCount} 章 · ${version.totalChars} 字`);
   };
 
   const handleRestoreVersion = async (versionId: string) => {
     if (!selectedReport) return;
     setRestoring(true);
     await new Promise(r => setTimeout(r, 400));
-    const sections = restoreReportVersion(selectedReportId, versionId);
-    if (sections) {
-      const renumbered = sections.map((s, i) => ({ ...s, order: i + 1 }));
-      updateReport(selectedReportId, { sections: renumbered });
-      showToast('success', '已恢复历史版本', `共 ${renumbered.length} 个章节`);
+    const restored = restoreReportVersion(selectedReportId, versionId) as RestoredVersion | null;
+    if (restored) {
+      const renumbered = restored.sections.map((s, i) => ({ ...s, order: i + 1 }));
+      // 同时恢复标题和章节
+      updateReport(selectedReportId, { title: restored.title, sections: renumbered });
+      // 如果正在编辑标题，同步更新draftTitle
+      setDraftTitle(restored.title);
+      // 清除自动保存，避免旧的自动保存覆盖刚恢复的内容
+      clearAutosave(selectedReportId);
+      const v = versions.find(x => x.id === versionId);
+      showToast(
+        'success',
+        '已恢复历史版本',
+        `${restored.title} · ${formatDate(v?.timestamp || new Date().toISOString())} · ${restored.sections.length} 章`
+      );
     } else {
       showToast('error', '恢复失败', '版本数据已损坏或过期');
     }
@@ -571,6 +670,19 @@ export default function ReportGenerator() {
                     {selectedExportSections.size > 0
                       ? `已选 ${selectedExportSections.size}/${selectedReport.sections.length} 章导出`
                       : `${selectedReport.sections.length} 个章节`}
+                  </span>
+                  {/* 自动保存指示器 */}
+                  <span className="text-[10px] shrink-0 flex items-center gap-1">
+                    {autosaveIndicator === 'saving' && (
+                      <span className="text-ocean-400 flex items-center gap-1">
+                        <Loader2 className="w-3 h-3 animate-spin" />自动保存中…
+                      </span>
+                    )}
+                    {autosaveIndicator === 'saved' && (
+                      <span className="text-emerald-400 flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3" />已自动保存
+                      </span>
+                    )}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
